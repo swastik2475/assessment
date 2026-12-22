@@ -1,0 +1,113 @@
+# Copy to .github/workflows/pipeline.yml to run.
+# UNTESTED: never executed. "PSEUDOCODE" marks steps that need real application code.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      simulate_prod_failure:
+        description: Force the production health check to fail (rollback drill)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit and integration tests (PSEUDOCODE)
+        run: echo "PSEUDOCODE - make test (includes concurrent-retry test against PostgreSQL)"
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: build
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+
+  staging:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Run backward-compatible DB migration (PSEUDOCODE)
+        run: echo "PSEUDOCODE - run one-off ECS migration task and check its exit code"
+      - name: Deploy to staging
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER }}
+          SERVICE: ${{ vars.ECS_SERVICE }}
+          HEALTH_URL: ${{ vars.HEALTH_URL }}
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}@${{ needs.build.outputs.digest }}
+        run: bash task-1/deploy.sh
+
+  production:
+    needs: [build, staging]
+    runs-on: ubuntu-latest
+    environment: production # configure required reviewers in GitHub
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Block releases during the application window
+        run: |
+          now=$(TZ=Asia/Kolkata date +%H%M)
+          if [[ "$now" > "0829" && "$now" < "0945" ]]; then
+            echo "::error::Release freeze 08:30-09:45 IST"
+            exit 1
+          fi
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Run backward-compatible DB migration (PSEUDOCODE)
+        run: echo "PSEUDOCODE - run one-off ECS migration task and check its exit code"
+      - name: Deploy to production with rollback
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER }}
+          SERVICE: ${{ vars.ECS_SERVICE }}
+          HEALTH_URL: ${{ vars.HEALTH_URL }}
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}@${{ needs.build.outputs.digest }}
+          SIMULATE_FAILURE: ${{ inputs.simulate_prod_failure || false }}
+        run: bash task-1/deploy.sh
